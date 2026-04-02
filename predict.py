@@ -4,6 +4,7 @@ from mira.model import MiraTTS
 
 # Load finetuned Vietnamese checkpoint
 mira_tts = MiraTTS('outputs_vi/checkpoint-25000')  ## Load local finetuned model
+print(f"Backend: {mira_tts.backend}")
 
 file = "2.wav"  ## can be mp3/wav/ogg or anything that librosa supports
 text = "Xin chào, đây là giọng nói tiếng Việt được tạo bởi mô hình MiraTTS đã finetune."

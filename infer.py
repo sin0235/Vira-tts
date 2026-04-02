@@ -90,7 +90,7 @@ Examples:
     # Load model
     print(f"🔄 Loading model from: {args.model}")
     mira_tts = MiraTTS(args.model)
-    print("✅ Model loaded!")
+    print(f"✅ Model loaded! Backend: {mira_tts.backend}")
     
     # Encode reference audio
     print(f"🎤 Encoding reference audio: {args.reference}")

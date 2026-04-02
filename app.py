@@ -29,7 +29,7 @@ download_model_if_needed()
 
 print("🔄 Loading Vira-TTS...")
 mira_tts = MiraTTS(MODEL_PATH)
-print("✅ Model loaded!")
+print(f"✅ Model loaded! Backend: {mira_tts.backend}")
 
 SAMPLE_RATE = 48000
 

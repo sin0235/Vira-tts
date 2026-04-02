@@ -1,10 +1,17 @@
 import gc
+import json
+import os
 import re
 import torch
 import logging
 from itertools import cycle
 from ncodec.codec import TTSCodec
 from lmdeploy import pipeline, GenerationConfig, TurbomindEngineConfig
+
+try:
+    from lmdeploy import PytorchEngineConfig
+except ImportError:  # pragma: no cover - depends on lmdeploy version
+    PytorchEngineConfig = None
 
 from mira.utils import clear_cache, split_text
 
@@ -76,10 +83,21 @@ def apply_fade_in_out(audio: torch.Tensor, fade_in_samples: int = 0, fade_out_sa
 
 class MiraTTS:
 
-    def __init__(self, model_dir="YatharthS/MiraTTS", tp=1, enable_prefix_caching=True, cache_max_entry_count=0.2):
-        
-        backend_config = TurbomindEngineConfig(cache_max_entry_count=cache_max_entry_count, tp=tp, dtype='bfloat16', enable_prefix_caching=enable_prefix_caching)
-        self.pipe = pipeline(model_dir, backend_config=backend_config)
+    def __init__(
+        self,
+        model_dir="YatharthS/MiraTTS",
+        tp=1,
+        enable_prefix_caching=True,
+        cache_max_entry_count=0.2,
+        backend: str = "auto",
+    ):
+        self._ensure_tokenizer_config(model_dir)
+        self.model_dir = model_dir
+        self.tp = tp
+        self.enable_prefix_caching = enable_prefix_caching
+        self.cache_max_entry_count = cache_max_entry_count
+        self.backend = self._resolve_backend(backend)
+        self.pipe = self._build_pipeline(self.backend)
         self.gen_config = GenerationConfig(top_p=0.95,
                               top_k=50,
                               temperature=0.8,
@@ -88,6 +106,97 @@ class MiraTTS:
                               do_sample=True,
                               min_p=0.05)
         self.codec = TTSCodec()
+
+    def _resolve_backend(self, backend: str) -> str:
+        """Pick an LMDeploy backend, preferring PyTorch on Colab/T4-style GPUs."""
+        backend = os.getenv("VIRA_TTS_BACKEND", backend).strip().lower()
+        if backend in {"turbomind", "pytorch"}:
+            return backend
+
+        if backend not in {"", "auto"}:
+            logger.warning("Unknown backend %r. Falling back to automatic selection.", backend)
+
+        if PytorchEngineConfig is not None and torch.cuda.is_available():
+            gpu_name = torch.cuda.get_device_name(0).upper()
+            major, _minor = torch.cuda.get_device_capability(0)
+            if "T4" in gpu_name or major < 8:
+                logger.info("Selecting PyTorch backend for GPU %s", gpu_name)
+                return "pytorch"
+
+        return "turbomind"
+
+    def _build_pipeline(self, backend: str):
+        """Construct the requested LMDeploy pipeline backend."""
+        if backend == "pytorch":
+            if PytorchEngineConfig is None:
+                raise RuntimeError(
+                    "LMDeploy PyTorch backend is unavailable in this environment. "
+                    "Install a version that exposes PytorchEngineConfig or use VIRA_TTS_BACKEND=turbomind."
+                )
+
+            logger.info("Loading LMDeploy pipeline with PyTorch backend")
+            backend_config = PytorchEngineConfig(tp=self.tp)
+            return pipeline(self.model_dir, backend_config=backend_config)
+
+        logger.info("Loading LMDeploy pipeline with TurboMind backend")
+        backend_config = TurbomindEngineConfig(
+            cache_max_entry_count=self.cache_max_entry_count,
+            tp=self.tp,
+            dtype='bfloat16',
+            enable_prefix_caching=self.enable_prefix_caching,
+        )
+        return pipeline(self.model_dir, backend_config=backend_config)
+
+    def _switch_backend(self, backend: str) -> bool:
+        """Rebuild the pipeline on a different backend when generation is degenerate."""
+        if backend == self.backend:
+            return False
+
+        try:
+            self.pipe = self._build_pipeline(backend)
+        except Exception as error:
+            logger.warning("Failed to switch backend from %s to %s: %s", self.backend, backend, error)
+            return False
+
+        logger.warning("Switched LMDeploy backend from %s to %s", self.backend, backend)
+        self.backend = backend
+        return True
+
+    @staticmethod
+    def _ensure_tokenizer_config(model_dir: str) -> None:
+        """
+        Patch local HF tokenizer configs that need the regex compatibility fix.
+
+        Some recent tokenizers emit a warning and tokenize incorrectly unless
+        `fix_mistral_regex=True` is present in tokenizer_config.json. In this
+        project that can corrupt `context_token_*` / `speech_token_*` handling
+        badly enough for the model to emit punctuation instead of audio tokens.
+        """
+        if not os.path.isdir(model_dir):
+            return
+
+        tokenizer_config_path = os.path.join(model_dir, "tokenizer_config.json")
+        if not os.path.isfile(tokenizer_config_path):
+            return
+
+        try:
+            with open(tokenizer_config_path, "r", encoding="utf-8") as f:
+                tokenizer_config = json.load(f)
+        except Exception as error:
+            logger.warning("Failed to read tokenizer config at %s: %s", tokenizer_config_path, error)
+            return
+
+        if tokenizer_config.get("fix_mistral_regex") is True:
+            return
+
+        tokenizer_config["fix_mistral_regex"] = True
+        try:
+            with open(tokenizer_config_path, "w", encoding="utf-8") as f:
+                json.dump(tokenizer_config, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            logger.info("Patched tokenizer config with fix_mistral_regex=True: %s", tokenizer_config_path)
+        except Exception as error:
+            logger.warning("Failed to patch tokenizer config at %s: %s", tokenizer_config_path, error)
 
     def set_params(self, top_p=0.95, top_k=50, temperature=0.8, max_new_tokens=1024, repetition_penalty=1.2, min_p=0.05):
         """sets sampling parameters for the llm"""
@@ -144,6 +253,7 @@ class MiraTTS:
         context_tokens: str,
         max_retries: int = 3,
         log_prefix: str = "",
+        allow_backend_fallback: bool = True,
     ) -> torch.Tensor:
         """
         Generate speech tokens and decode them, retrying when the LLM emits
@@ -201,6 +311,26 @@ class MiraTTS:
             f"Got {last_n_tokens} tokens on the final attempt (minimum {required_speech_tokens} required). "
             f"Last response ({len(last_resp_text)} chars): {self._preview_response(last_resp_text)!r}"
         )
+
+        if (
+            allow_backend_fallback
+            and last_n_tokens == 0
+            and self.backend == "turbomind"
+            and PytorchEngineConfig is not None
+            and self._switch_backend("pytorch")
+        ):
+            logger.warning(
+                "%sTurboMind generated no speech tokens. Retrying once with the PyTorch backend.",
+                prefix,
+            )
+            return self._decode_with_retries(
+                formatted_prompt,
+                context_tokens,
+                max_retries=max_retries,
+                log_prefix=log_prefix,
+                allow_backend_fallback=False,
+            )
+
         if last_error is not None:
             error_message += f" Last decoder error: {last_error}"
             raise RuntimeError(error_message) from last_error
