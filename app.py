@@ -1,15 +1,21 @@
-import time
+import multiprocessing as mp
 import os
-import traceback
-import torch
+import threading
+import time
+
 import gradio as gr
 from huggingface_hub import snapshot_download
-from mira.model import MiraTTS
+
 from mira.utils import split_text
 
 # Model config
 HF_MODEL_ID = "dolly-vn/Vira-TTS"
 MODEL_PATH = "model_pretrained"
+SAMPLE_RATE = 48000
+
+_mira_tts = None
+_model_lock = threading.Lock()
+
 
 def download_model_if_needed():
     """Download model from HuggingFace if not exists locally."""
@@ -24,14 +30,24 @@ def download_model_if_needed():
     else:
         print(f"✅ Model found at: {MODEL_PATH}")
 
-# Download model if needed
-download_model_if_needed()
 
-print("🔄 Loading Vira-TTS...")
-mira_tts = MiraTTS(MODEL_PATH)
-print(f"✅ Model loaded! Backend: {mira_tts.backend}")
+def get_model():
+    """Lazy-load MiraTTS to avoid multiprocessing spawn issues on Colab."""
+    global _mira_tts
 
-SAMPLE_RATE = 48000
+    if _mira_tts is not None:
+        return _mira_tts
+
+    with _model_lock:
+        if _mira_tts is None:
+            from mira.model import MiraTTS
+
+            download_model_if_needed()
+            print("🔄 Loading Vira-TTS...")
+            _mira_tts = MiraTTS(MODEL_PATH)
+            print(f"✅ Model loaded! Backend: {_mira_tts.backend}")
+
+    return _mira_tts
 
 
 def generate_speech(text: str, reference_audio: str):
@@ -44,6 +60,8 @@ def generate_speech(text: str, reference_audio: str):
         return None, "Vui lòng upload file audio tham chiếu."
 
     try:
+        mira_tts = get_model()
+
         # Encode reference audio
         context_tokens = mira_tts.encode_audio(reference_audio)
 
@@ -54,10 +72,8 @@ def generate_speech(text: str, reference_audio: str):
         start_time = time.time()
 
         if len(sentences) == 1:
-            # Single sentence - use generate
             audio = mira_tts.generate(sentences[0], context_tokens)
         else:
-            # Multiple sentences - use batch_generate
             audio = mira_tts.batch_generate(sentences, [context_tokens])
 
         inference_time = time.time() - start_time
@@ -67,7 +83,6 @@ def generate_speech(text: str, reference_audio: str):
         audio_duration = len(audio_np) / SAMPLE_RATE
         rtf = inference_time / audio_duration
 
-        # Create stats message
         stats = f"📝 Số câu: {len(sentences)} | ⏱️ Inference: {inference_time:.2f}s | 🎵 Audio: {audio_duration:.2f}s | 📊 RTF: {rtf:.4f}"
 
         return (SAMPLE_RATE, audio_np), stats
@@ -76,63 +91,70 @@ def generate_speech(text: str, reference_audio: str):
         return None, f"Lỗi: {str(e)}"
 
 
-# Create Gradio interface
-with gr.Blocks(title="Vira-TTS Vietnamese", theme=gr.themes.Soft()) as demo: # type: ignore
-    gr.Markdown("""
-    # 🎙️ Vira-TTS Vietnamese
-    ### Text-to-Speech với Voice Cloning
+def create_demo():
+    """Build the Gradio UI without initializing the model at import time."""
+    with gr.Blocks(title="Vira-TTS Vietnamese", theme=gr.themes.Soft()) as demo:  # type: ignore
+        gr.Markdown("""
+        # 🎙️ Vira-TTS Vietnamese
+        ### Text-to-Speech với Voice Cloning
 
-    Upload một file audio tham chiếu để clone giọng nói, sau đó nhập văn bản để tạo audio.
+        Upload một file audio tham chiếu để clone giọng nói, sau đó nhập văn bản để tạo audio.
 
-    **Upsampler:** FlashSR (48kHz output, 14x realtime)
-    """)
+        **Upsampler:** FlashSR (48kHz output, 14x realtime)
+        """)
 
-    with gr.Row():
-        with gr.Column(scale=1):
-            text_input = gr.Textbox(
-                label="Văn bản",
-                placeholder="Nhập văn bản tiếng Việt tại đây...",
-                lines=5
+        with gr.Row():
+            with gr.Column(scale=1):
+                text_input = gr.Textbox(
+                    label="Văn bản",
+                    placeholder="Nhập văn bản tiếng Việt tại đây...",
+                    lines=5
+                )
+                reference_audio = gr.Audio(
+                    label="Audio tham chiếu (để clone giọng)",
+                    type="filepath"
+                )
+                generate_btn = gr.Button("🎵 Tạo Audio", variant="primary", size="lg")
+
+            with gr.Column(scale=1):
+                output_audio = gr.Audio(
+                    label="Audio đầu ra",
+                    type="numpy"
+                )
+                stats_output = gr.Textbox(
+                    label="Thống kê",
+                    interactive=False
+                )
+
+        gr.Markdown("### 📝 Ví dụ văn bản:")
+        with gr.Row():
+            gr.Button("Xin chào, tôi là trợ lý ảo.").click(
+                fn=lambda: "Xin chào, tôi là trợ lý ảo Vira-TTS.",
+                outputs=[text_input]
             )
-            reference_audio = gr.Audio(
-                label="Audio tham chiếu (để clone giọng)",
-                type="filepath"
+            gr.Button("Thời tiết hôm nay").click(
+                fn=lambda: "Hôm nay thời tiết rất đẹp, chúng ta đi dạo nhé!",
+                outputs=[text_input]
             )
-            generate_btn = gr.Button("🎵 Tạo Audio", variant="primary", size="lg")
-
-        with gr.Column(scale=1):
-            output_audio = gr.Audio(
-                label="Audio đầu ra",
-                type="numpy"
-            )
-            stats_output = gr.Textbox(
-                label="Thống kê",
-                interactive=False
+            gr.Button("Công nghệ AI").click(
+                fn=lambda: "Công nghệ trí tuệ nhân tạo đang phát triển rất nhanh chóng.",
+                outputs=[text_input]
             )
 
-    # Example texts (click to fill)
-    gr.Markdown("### 📝 Ví dụ văn bản:")
-    with gr.Row():
-        gr.Button("Xin chào, tôi là trợ lý ảo.").click(
-            fn=lambda: "Xin chào, tôi là trợ lý ảo Vira-TTS.",
-            outputs=[text_input]
+        generate_btn.click(
+            fn=generate_speech,
+            inputs=[text_input, reference_audio],
+            outputs=[output_audio, stats_output]
         )
-        gr.Button("Thời tiết hôm nay").click(
-            fn=lambda: "Hôm nay thời tiết rất đẹp, chúng ta đi dạo nhé!",
-            outputs=[text_input]
-        )
-        gr.Button("Công nghệ AI").click(
-            fn=lambda: "Công nghệ trí tuệ nhân tạo đang phát triển rất nhanh chóng.",
-            outputs=[text_input]
-        )
 
-    # Event handler
-    generate_btn.click(
-        fn=generate_speech,
-        inputs=[text_input, reference_audio],
-        outputs=[output_audio, stats_output]
-    )
+    return demo
 
-if __name__ == "__main__":
+
+def main():
+    mp.freeze_support()
+    demo = create_demo()
     demo.launch(server_name="0.0.0.0", server_port=7860)
 
+
+if __name__ == "__main__":
+    main()
