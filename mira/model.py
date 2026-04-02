@@ -13,6 +13,12 @@ try:
 except ImportError:  # pragma: no cover - depends on lmdeploy version
     PytorchEngineConfig = None
 
+try:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+except ImportError:  # pragma: no cover - depends on environment
+    AutoModelForCausalLM = None
+    AutoTokenizer = None
+
 from mira.utils import clear_cache, split_text
 
 logger = logging.getLogger(__name__)
@@ -110,42 +116,76 @@ class MiraTTS:
         self.tp = tp
         self.enable_prefix_caching = enable_prefix_caching
         self.cache_max_entry_count = cache_max_entry_count
+        self._hf_model = None
+        self._hf_tokenizer = None
         self.backend = self._resolve_backend(backend)
         self.pipe = self._build_pipeline(self.backend)
-        self.gen_config = GenerationConfig(top_p=0.95,
-                              top_k=50,
-                              temperature=0.8,
-                              max_new_tokens=1024,
-                              repetition_penalty=1.2,
-                              do_sample=True,
-                              min_p=0.05)
+        self.set_params()
         self.codec = TTSCodec()
 
     def _resolve_backend(self, backend: str) -> str:
-        """Pick an LMDeploy backend, preferring PyTorch on Colab/T4-style GPUs."""
+        """Pick an inference backend, preferring Transformers on Colab/T4 GPUs."""
         backend = os.getenv("VIRA_TTS_BACKEND", backend).strip().lower()
-        if backend in {"turbomind", "pytorch"}:
+        if backend in {"turbomind", "pytorch", "transformers"}:
             return backend
 
         if backend not in {"", "auto"}:
             logger.warning("Unknown backend %r. Falling back to automatic selection.", backend)
 
-        if PytorchEngineConfig is not None and torch.cuda.is_available():
+        if torch.cuda.is_available():
             gpu_name = torch.cuda.get_device_name(0).upper()
             major, _minor = torch.cuda.get_device_capability(0)
-            if "T4" in gpu_name or major < 8:
+            if AutoModelForCausalLM is not None and AutoTokenizer is not None and ("T4" in gpu_name or major < 8):
+                logger.info("Selecting Transformers backend for GPU %s", gpu_name)
+                return "transformers"
+            if PytorchEngineConfig is not None and ("T4" in gpu_name or major < 8):
                 logger.info("Selecting PyTorch backend for GPU %s", gpu_name)
                 return "pytorch"
 
         return "turbomind"
 
     def _build_pipeline(self, backend: str):
-        """Construct the requested LMDeploy pipeline backend."""
+        """Construct the requested inference backend."""
+        self._hf_model = None
+        self._hf_tokenizer = None
+
+        if backend == "transformers":
+            if AutoModelForCausalLM is None or AutoTokenizer is None:
+                raise RuntimeError(
+                    "Transformers backend is unavailable in this environment. "
+                    "Install transformers>=4.57.6 or use VIRA_TTS_BACKEND=turbomind."
+                )
+
+            logger.info("Loading Transformers backend")
+            tokenizer = AutoTokenizer.from_pretrained(
+                self.model_dir,
+                trust_remote_code=True,
+            )
+            if tokenizer.pad_token_id is None:
+                tokenizer.pad_token_id = tokenizer.eos_token_id
+
+            model_kwargs = {
+                "trust_remote_code": True,
+                "low_cpu_mem_usage": True,
+            }
+            if torch.cuda.is_available():
+                model_kwargs["torch_dtype"] = torch.float16
+                model_kwargs["device_map"] = "auto"
+
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_dir,
+                **model_kwargs,
+            )
+            model.eval()
+            self._hf_tokenizer = tokenizer
+            self._hf_model = model
+            return model
+
         if backend == "pytorch":
             if PytorchEngineConfig is None:
                 raise RuntimeError(
                     "LMDeploy PyTorch backend is unavailable in this environment. "
-                    "Install a version that exposes PytorchEngineConfig or use VIRA_TTS_BACKEND=turbomind."
+                    "Install a version that exposes PytorchEngineConfig or use VIRA_TTS_BACKEND=transformers."
                 )
 
             logger.info("Loading LMDeploy pipeline with PyTorch backend")
@@ -175,6 +215,19 @@ class MiraTTS:
         logger.warning("Switched LMDeploy backend from %s to %s", self.backend, backend)
         self.backend = backend
         return True
+
+    def _fallback_backends(self) -> list[str]:
+        """Return fallback backends ordered by preference for the current backend."""
+        fallbacks: list[str] = []
+        if self.backend == "turbomind":
+            if PytorchEngineConfig is not None:
+                fallbacks.append("pytorch")
+            if AutoModelForCausalLM is not None and AutoTokenizer is not None:
+                fallbacks.append("transformers")
+        elif self.backend == "pytorch":
+            if AutoModelForCausalLM is not None and AutoTokenizer is not None:
+                fallbacks.append("transformers")
+        return fallbacks
 
     @staticmethod
     def _validate_model_snapshot(model_dir: str) -> None:
@@ -255,9 +308,17 @@ class MiraTTS:
             logger.warning("Failed to patch tokenizer config at %s: %s", tokenizer_config_path, error)
 
     def set_params(self, top_p=0.95, top_k=50, temperature=0.8, max_new_tokens=1024, repetition_penalty=1.2, min_p=0.05):
-        """sets sampling parameters for the llm"""
-      
-        self.gen_config = GenerationConfig(top_p=top_p, top_k=top_k, temperature=temperature, max_new_tokens=max_new_tokens, repetition_penalty=repetition_penalty, min_p=min_p, do_sample=True)
+        """Set sampling parameters for all generation backends."""
+        self.sampling_params = {
+            "top_p": top_p,
+            "top_k": top_k,
+            "temperature": temperature,
+            "max_new_tokens": max_new_tokens,
+            "repetition_penalty": repetition_penalty,
+            "min_p": min_p,
+            "do_sample": True,
+        }
+        self.gen_config = GenerationConfig(**self.sampling_params)
       
     def c_cache(self):
         clear_cache()
@@ -303,6 +364,49 @@ class MiraTTS:
         """Compact response preview for logs and exceptions."""
         return text[:limit].replace("\n", "\\n")
 
+    def _generate_response_text(self, formatted_prompt: str) -> str:
+        """Generate raw text from the currently selected backend."""
+        if self.backend == "transformers":
+            if self._hf_model is None or self._hf_tokenizer is None:
+                raise RuntimeError("Transformers backend is not initialized.")
+
+            inputs = self._hf_tokenizer(
+                formatted_prompt,
+                return_tensors="pt",
+                add_special_tokens=False,
+            )
+
+            model_device = next(self._hf_model.parameters()).device
+            inputs = {name: tensor.to(model_device) for name, tensor in inputs.items()}
+
+            generation_kwargs = {
+                "do_sample": self.sampling_params["do_sample"],
+                "top_p": self.sampling_params["top_p"],
+                "top_k": self.sampling_params["top_k"],
+                "temperature": self.sampling_params["temperature"],
+                "max_new_tokens": self.sampling_params["max_new_tokens"],
+                "repetition_penalty": self.sampling_params["repetition_penalty"],
+                "pad_token_id": self._hf_tokenizer.pad_token_id,
+                "eos_token_id": self._hf_tokenizer.eos_token_id,
+                "use_cache": True,
+            }
+            if self.sampling_params["min_p"] is not None:
+                generation_kwargs["min_p"] = self.sampling_params["min_p"]
+
+            with torch.inference_mode():
+                output = self._hf_model.generate(**inputs, **generation_kwargs)
+
+            prompt_len = inputs["input_ids"].shape[-1]
+            generated_ids = output[0][prompt_len:]
+            return self._hf_tokenizer.decode(
+                generated_ids,
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+
+        response = self.pipe([formatted_prompt], gen_config=self.gen_config, do_preprocess=False)
+        return response[0].text
+
     def _decode_with_retries(
         self,
         formatted_prompt: str,
@@ -323,8 +427,7 @@ class MiraTTS:
         prefix = f"{log_prefix}: " if log_prefix else ""
 
         for attempt in range(max_retries):
-            response = self.pipe([formatted_prompt], gen_config=self.gen_config, do_preprocess=False)
-            resp_text = response[0].text
+            resp_text = self._generate_response_text(formatted_prompt)
             speech_token_text, n_tokens = self._sanitize_speech_tokens(resp_text)
 
             last_resp_text = resp_text
@@ -368,24 +471,25 @@ class MiraTTS:
             f"Last response ({len(last_resp_text)} chars): {self._preview_response(last_resp_text)!r}"
         )
 
-        if (
-            allow_backend_fallback
-            and last_n_tokens == 0
-            and self.backend == "turbomind"
-            and PytorchEngineConfig is not None
-            and self._switch_backend("pytorch")
-        ):
-            logger.warning(
-                "%sTurboMind generated no speech tokens. Retrying once with the PyTorch backend.",
-                prefix,
-            )
-            return self._decode_with_retries(
-                formatted_prompt,
-                context_tokens,
-                max_retries=max_retries,
-                log_prefix=log_prefix,
-                allow_backend_fallback=False,
-            )
+        if allow_backend_fallback and last_n_tokens == 0:
+            for fallback_backend in self._fallback_backends():
+                previous_backend = self.backend
+                if not self._switch_backend(fallback_backend):
+                    continue
+
+                logger.warning(
+                    "%s%s generated no speech tokens. Retrying once with the %s backend.",
+                    prefix,
+                    previous_backend,
+                    fallback_backend,
+                )
+                return self._decode_with_retries(
+                    formatted_prompt,
+                    context_tokens,
+                    max_retries=max_retries,
+                    log_prefix=log_prefix,
+                    allow_backend_fallback=False,
+                )
 
         if last_error is not None:
             error_message += f" Last decoder error: {last_error}"

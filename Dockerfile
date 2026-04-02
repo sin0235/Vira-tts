@@ -26,7 +26,7 @@ RUN pip install --upgrade pip \
         torchaudio==2.6.0 \
     && pip install \
         lmdeploy \
-        transformers==4.46.2 \
+        transformers==4.57.6 \
         librosa \
         "fastaudiosr @ git+https://github.com/ysharma3501/FlashSR.git" \
         "ncodec @ git+https://github.com/ysharma3501/FastBiCodec.git" \
