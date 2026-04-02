@@ -101,9 +101,110 @@ class MiraTTS:
         return split_text(text)
 
     @staticmethod
-    def _count_speech_tokens(text: str) -> int:
-        """Count speech_token_XXX patterns in LLM output."""
-        return len(re.findall(r"speech_token_\d+", text))
+    def _extract_speech_token_ids(text: str) -> list[str]:
+        """Extract speech token ids exactly the way the codec decoder does."""
+        return re.findall(r"speech_token_(\d+)", text)
+
+    @classmethod
+    def _sanitize_speech_tokens(cls, text: str) -> tuple[str, int]:
+        """
+        Keep only decoder-compatible speech tokens from LLM output.
+
+        This mirrors the codec decoder's regex parsing and strips any extra
+        assistant text before the tokens reach ONNX.
+        """
+        token_ids = cls._extract_speech_token_ids(text)
+        token_text = " ".join(f"speech_token_{token_id}" for token_id in token_ids)
+        return token_text, len(token_ids)
+
+    @classmethod
+    def _count_speech_tokens(cls, text: str) -> int:
+        """Count speech tokens exactly the way the codec decoder does."""
+        return len(cls._extract_speech_token_ids(text))
+
+    @staticmethod
+    def _count_context_tokens(text: str) -> int:
+        """Count context_token_XXX patterns in encoded reference audio."""
+        return len(re.findall(r"context_token_\d+", text))
+
+    @staticmethod
+    def _is_empty_decoder_shape_error(error: Exception) -> bool:
+        """Detect the known ONNX failure caused by too-short speech token input."""
+        message = str(error)
+        return "/out_project/Conv" in message or "Invalid input shape: {0}" in message
+
+    @staticmethod
+    def _preview_response(text: str, limit: int = 200) -> str:
+        """Compact response preview for logs and exceptions."""
+        return text[:limit].replace("\n", "\\n")
+
+    def _decode_with_retries(
+        self,
+        formatted_prompt: str,
+        context_tokens: str,
+        max_retries: int = 3,
+        log_prefix: str = "",
+    ) -> torch.Tensor:
+        """
+        Generate speech tokens and decode them, retrying when the LLM emits
+        too few tokens or the ONNX decoder still rejects the sequence.
+        """
+        required_speech_tokens = MIN_SPEECH_TOKENS
+        last_error = None
+        last_resp_text = ""
+        last_n_tokens = 0
+
+        prefix = f"{log_prefix}: " if log_prefix else ""
+
+        for attempt in range(max_retries):
+            response = self.pipe([formatted_prompt], gen_config=self.gen_config, do_preprocess=False)
+            resp_text = response[0].text
+            speech_token_text, n_tokens = self._sanitize_speech_tokens(resp_text)
+
+            last_resp_text = resp_text
+            last_n_tokens = n_tokens
+
+            if n_tokens < required_speech_tokens:
+                if n_tokens == 0:
+                    logger.warning(
+                        "%sAttempt %d/%d: LLM produced 0 speech tokens, retrying...",
+                        prefix, attempt + 1, max_retries,
+                    )
+                else:
+                    logger.warning(
+                        "%sAttempt %d/%d: LLM produced only %d speech tokens "
+                        "(minimum %d required before decode), retrying...",
+                        prefix, attempt + 1, max_retries, n_tokens, required_speech_tokens,
+                    )
+                continue
+
+            try:
+                return self.codec.decode(speech_token_text, context_tokens)
+            except Exception as error:
+                last_error = error
+
+                if self._is_empty_decoder_shape_error(error):
+                    required_speech_tokens = max(required_speech_tokens + 1, n_tokens + 1)
+                    logger.warning(
+                        "%sAttempt %d/%d: Decoder rejected %d speech tokens with an "
+                        "empty-shape Conv error. Raising the minimum to %d and retrying...",
+                        prefix, attempt + 1, max_retries, n_tokens, required_speech_tokens,
+                    )
+                else:
+                    logger.warning(
+                        "%sAttempt %d/%d: Decoder failed with %d speech tokens, retrying... Error: %s",
+                        prefix, attempt + 1, max_retries, n_tokens, error,
+                    )
+
+        error_message = (
+            f"{prefix}LLM failed to generate a decodable speech token sequence after {max_retries} attempts. "
+            f"Got {last_n_tokens} tokens on the final attempt (minimum {required_speech_tokens} required). "
+            f"Last response ({len(last_resp_text)} chars): {self._preview_response(last_resp_text)!r}"
+        )
+        if last_error is not None:
+            error_message += f" Last decoder error: {last_error}"
+            raise RuntimeError(error_message) from last_error
+        raise RuntimeError(error_message)
 
     def encode_audio(self, audio_file):
         """encodes audio into context tokens"""
@@ -123,42 +224,14 @@ class MiraTTS:
             fade_out_ms: Fade out duration in milliseconds
             max_retries: Max attempts if LLM produces no/insufficient speech tokens
         """
-        formatted_prompt = self.codec.format_prompt(text, context_tokens, None)
-
-        for attempt in range(max_retries):
-            response = self.pipe([formatted_prompt], gen_config=self.gen_config, do_preprocess=False)
-            resp_text = response[0].text
-            n_tokens = self._count_speech_tokens(resp_text)
-
-            if n_tokens >= MIN_SPEECH_TOKENS:
-                break
-
-            if n_tokens == 0:
-                logger.warning(
-                    "Attempt %d/%d: LLM produced 0 speech tokens, retrying...",
-                    attempt + 1, max_retries,
-                )
-            else:
-                logger.warning(
-                    "Attempt %d/%d: LLM produced only %d speech tokens "
-                    "(minimum %d required for ONNX decoder), retrying...",
-                    attempt + 1, max_retries, n_tokens, MIN_SPEECH_TOKENS,
-                )
-        else:
-            raise RuntimeError(
-                f"LLM failed to generate enough speech tokens after {max_retries} attempts. "
-                f"Got {n_tokens} tokens (minimum {MIN_SPEECH_TOKENS}). "
-                f"Last response ({len(resp_text)} chars): {resp_text[:200]!r}"
+        if self._count_context_tokens(context_tokens) == 0:
+            raise ValueError(
+                "Reference audio encoding produced 0 context tokens. "
+                "Please use a valid speech reference sample."
             )
 
-        try:
-            audio = self.codec.decode(resp_text, context_tokens)
-        except Exception as e:
-            raise RuntimeError(
-                f"ONNX decoder failed (got {n_tokens} speech tokens). "
-                f"This usually means the LLM output was malformed. "
-                f"Original error: {e}"
-            ) from e
+        formatted_prompt = self.codec.format_prompt(text, context_tokens, None)
+        audio = self._decode_with_retries(formatted_prompt, context_tokens, max_retries=max_retries)
 
         # Apply fade in/out
         sample_rate = 48000
@@ -168,7 +241,15 @@ class MiraTTS:
 
         return audio
 
-    def batch_generate(self, prompts, context_tokens, crossfade_ms: int = 50, fade_in_ms: int = 10, fade_out_ms: int = 50):
+    def batch_generate(
+        self,
+        prompts,
+        context_tokens,
+        crossfade_ms: int = 50,
+        fade_in_ms: int = 10,
+        fade_out_ms: int = 50,
+        max_retries: int = 3,
+    ):
         """
         Generates speech from text, for larger batch size with crossfade.
 
@@ -178,9 +259,15 @@ class MiraTTS:
             crossfade_ms: Crossfade duration between sentences in milliseconds
             fade_in_ms: Fade in duration at the beginning in milliseconds
             fade_out_ms: Fade out duration at the end in milliseconds
+            max_retries: Max single-sentence retry attempts for invalid batch outputs
         """
         formatted_prompts = []
         for prompt, context_token in zip(prompts, cycle(context_tokens)):
+            if self._count_context_tokens(context_token) == 0:
+                raise ValueError(
+                    "Reference audio encoding produced 0 context tokens. "
+                    "Please use a valid speech reference sample."
+                )
             formatted_prompt = self.codec.format_prompt(prompt, context_token, None)
             formatted_prompts.append(formatted_prompt)
 
@@ -188,31 +275,36 @@ class MiraTTS:
         generated_tokens = [response.text for response in responses]
 
         audios = []
-        for i, (generated_token, context_token) in enumerate(zip(generated_tokens, cycle(context_tokens))):
-            n_tokens = self._count_speech_tokens(generated_token)
-            if n_tokens < MIN_SPEECH_TOKENS:
-                if n_tokens == 0:
-                    logger.warning(
-                        "Sentence %d produced 0 speech tokens, skipping. "
-                        "Response: %r", i + 1, generated_token[:100],
-                    )
-                else:
-                    logger.warning(
-                        "Sentence %d produced only %d speech tokens "
-                        "(minimum %d for ONNX decoder), skipping. "
-                        "Response: %r",
-                        i + 1, n_tokens, MIN_SPEECH_TOKENS, generated_token[:100],
-                    )
-                continue
+        for i, (formatted_prompt, generated_token, context_token) in enumerate(
+            zip(formatted_prompts, generated_tokens, cycle(context_tokens))
+        ):
+            speech_token_text, n_tokens = self._sanitize_speech_tokens(generated_token)
+
             try:
-                audio = self.codec.decode(generated_token, context_token)
-                audios.append(audio)
-            except Exception as e:
-                logger.error(
-                    "Sentence %d: ONNX decoder failed with %d speech tokens: %s",
-                    i + 1, n_tokens, e,
+                if n_tokens < MIN_SPEECH_TOKENS:
+                    raise RuntimeError(
+                        f"Batch output contained only {n_tokens} speech tokens. "
+                        "Falling back to single-sentence retry."
+                    )
+
+                audio = self.codec.decode(speech_token_text, context_token)
+            except Exception as error:
+                logger.warning(
+                    "Sentence %d: Batch decode failed with %d speech tokens, retrying individually. Error: %s",
+                    i + 1, n_tokens, error,
                 )
-                continue
+                try:
+                    audio = self._decode_with_retries(
+                        formatted_prompt,
+                        context_token,
+                        max_retries=max_retries,
+                        log_prefix=f"Sentence {i + 1}",
+                    )
+                except Exception as retry_error:
+                    logger.error("Sentence %d: %s", i + 1, retry_error)
+                    continue
+
+            audios.append(audio)
 
         if not audios:
             raise RuntimeError(
