@@ -10,6 +10,8 @@ Usage:
 
 import os
 import argparse
+import json
+import shutil
 import time
 import soundfile as sf
 from huggingface_hub import snapshot_download
@@ -27,25 +29,68 @@ REQUIRED_MODEL_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
 )
+REQUIRED_CUSTOM_TOKENS = (
+    "speech_token_0",
+    "speech_token_1",
+    "context_token_0",
+    "context_token_1",
+)
 
 
 def download_model_if_needed():
-    """Download model from HuggingFace if required files are missing locally."""
+    """Download or repair the local model snapshot from HuggingFace."""
+    snapshot_valid, reason = validate_model_snapshot(MODEL_PATH)
     missing_files = [
         filename for filename in REQUIRED_MODEL_FILES
         if not os.path.isfile(os.path.join(MODEL_PATH, filename))
     ]
 
-    if not os.path.exists(MODEL_PATH) or not os.listdir(MODEL_PATH) or missing_files:
+    if not os.path.exists(MODEL_PATH) or not os.listdir(MODEL_PATH) or missing_files or not snapshot_valid:
         print(f"📥 Downloading model from HuggingFace: {HF_MODEL_ID}...")
         if missing_files:
             print(f"⚠️ Missing model files: {', '.join(missing_files)}")
+        if reason:
+            print(f"⚠️ {reason}")
+        if os.path.isdir(MODEL_PATH):
+            shutil.rmtree(MODEL_PATH, ignore_errors=True)
         snapshot_download(
             repo_id=HF_MODEL_ID,
             local_dir=MODEL_PATH,
             local_dir_use_symlinks=False
         )
+        snapshot_valid, reason = validate_model_snapshot(MODEL_PATH)
+        if not snapshot_valid:
+            raise RuntimeError(
+                f"Downloaded model snapshot is still invalid: {reason}. "
+                "Please delete model_pretrained and try downloading again."
+            )
         print("✅ Model downloaded!")
+
+
+def validate_model_snapshot(model_path: str) -> tuple[bool, str]:
+    """Check that the local snapshot contains the custom TTS token definitions."""
+    if not os.path.isdir(model_path) or not os.listdir(model_path):
+        return False, "Model snapshot is missing or empty."
+
+    for filename in REQUIRED_MODEL_FILES:
+        if not os.path.isfile(os.path.join(model_path, filename)):
+            return False, f"Model snapshot is missing required file {filename}."
+
+    added_tokens_path = os.path.join(model_path, "added_tokens.json")
+    try:
+        with open(added_tokens_path, "r", encoding="utf-8") as f:
+            added_tokens = json.load(f)
+    except Exception as error:
+        return False, f"Cannot read added_tokens.json: {error}"
+
+    missing_tokens = [token for token in REQUIRED_CUSTOM_TOKENS if token not in added_tokens]
+    if missing_tokens:
+        return False, (
+            "Tokenizer snapshot is missing required custom tokens: "
+            + ", ".join(missing_tokens)
+        )
+
+    return True, ""
 
 
 def main():
