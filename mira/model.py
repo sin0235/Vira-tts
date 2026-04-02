@@ -21,6 +21,14 @@ logger = logging.getLogger(__name__)
 # to produce a valid output. Below this threshold, the model produces empty
 # tensors that crash at the /out_project/Conv node.
 MIN_SPEECH_TOKENS = 10
+REQUIRED_MODEL_FILES = (
+    "added_tokens.json",
+    "config.json",
+    "model.safetensors",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
 
 
 def crossfade_audio(audio1: torch.Tensor, audio2: torch.Tensor, crossfade_samples: int) -> torch.Tensor:
@@ -91,6 +99,7 @@ class MiraTTS:
         cache_max_entry_count=0.2,
         backend: str = "auto",
     ):
+        self._validate_model_snapshot(model_dir)
         self._ensure_tokenizer_config(model_dir)
         self.model_dir = model_dir
         self.tp = tp
@@ -161,6 +170,48 @@ class MiraTTS:
         logger.warning("Switched LMDeploy backend from %s to %s", self.backend, backend)
         self.backend = backend
         return True
+
+    @staticmethod
+    def _validate_model_snapshot(model_dir: str) -> None:
+        """
+        Validate local HF snapshots before LMDeploy loads them.
+
+        This model depends on custom speech/context tokens. If the snapshot is
+        partial or `added_tokens.json` is wrong, the LLM often degenerates into
+        punctuation-only output such as "!!!!!!!!".
+        """
+        if not os.path.isdir(model_dir):
+            return
+
+        missing_files = [
+            filename for filename in REQUIRED_MODEL_FILES
+            if not os.path.isfile(os.path.join(model_dir, filename))
+        ]
+        if missing_files:
+            missing = ", ".join(missing_files)
+            raise RuntimeError(
+                f"Model snapshot at {model_dir!r} is incomplete. Missing files: {missing}. "
+                "Delete the local snapshot and download it again from Hugging Face."
+            )
+
+        added_tokens_path = os.path.join(model_dir, "added_tokens.json")
+        try:
+            with open(added_tokens_path, "r", encoding="utf-8") as f:
+                added_tokens = json.load(f)
+        except Exception as error:
+            raise RuntimeError(
+                f"Failed to read {added_tokens_path}. The model snapshot may be corrupted. "
+                "Delete the local snapshot and download it again."
+            ) from error
+
+        required_tokens = ("speech_token_0", "speech_token_1", "context_token_0", "context_token_1")
+        missing_tokens = [token for token in required_tokens if token not in added_tokens]
+        if missing_tokens:
+            missing = ", ".join(missing_tokens)
+            raise RuntimeError(
+                f"Tokenizer snapshot at {model_dir!r} is missing required custom tokens: {missing}. "
+                "This usually causes punctuation-only generations. Delete the local snapshot and re-download it."
+            )
 
     @staticmethod
     def _ensure_tokenizer_config(model_dir: str) -> None:

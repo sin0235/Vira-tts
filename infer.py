@@ -19,12 +19,27 @@ from huggingface_hub import snapshot_download
 HF_MODEL_ID = "dolly-vn/Vira-TTS"
 MODEL_PATH = "model_pretrained"
 SAMPLE_RATE = 48000
+REQUIRED_MODEL_FILES = (
+    "added_tokens.json",
+    "config.json",
+    "model.safetensors",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
 
 
 def download_model_if_needed():
-    """Download model from HuggingFace if not exists locally."""
-    if not os.path.exists(MODEL_PATH) or not os.listdir(MODEL_PATH):
+    """Download model from HuggingFace if required files are missing locally."""
+    missing_files = [
+        filename for filename in REQUIRED_MODEL_FILES
+        if not os.path.isfile(os.path.join(MODEL_PATH, filename))
+    ]
+
+    if not os.path.exists(MODEL_PATH) or not os.listdir(MODEL_PATH) or missing_files:
         print(f"📥 Downloading model from HuggingFace: {HF_MODEL_ID}...")
+        if missing_files:
+            print(f"⚠️ Missing model files: {', '.join(missing_files)}")
         snapshot_download(
             repo_id=HF_MODEL_ID,
             local_dir=MODEL_PATH,
