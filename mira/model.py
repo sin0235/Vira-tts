@@ -31,6 +31,11 @@ REQUIRED_MODEL_FILES = (
 )
 
 
+def has_required_token(token_map: dict, token_name: str) -> bool:
+    """Accept both plain and wrapped HF token spellings."""
+    return token_name in token_map or f"<|{token_name}|>" in token_map
+
+
 def crossfade_audio(audio1: torch.Tensor, audio2: torch.Tensor, crossfade_samples: int) -> torch.Tensor:
     """
     Crossfade between two audio tensors.
@@ -205,7 +210,7 @@ class MiraTTS:
             ) from error
 
         required_tokens = ("speech_token_0", "speech_token_1", "context_token_0", "context_token_1")
-        missing_tokens = [token for token in required_tokens if token not in added_tokens]
+        missing_tokens = [token for token in required_tokens if not has_required_token(added_tokens, token)]
         if missing_tokens:
             missing = ", ".join(missing_tokens)
             raise RuntimeError(

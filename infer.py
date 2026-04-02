@@ -37,6 +37,11 @@ REQUIRED_CUSTOM_TOKENS = (
 )
 
 
+def has_required_token(token_map: dict, token_name: str) -> bool:
+    """Accept both plain and wrapped HF token spellings."""
+    return token_name in token_map or f"<|{token_name}|>" in token_map
+
+
 def download_model_if_needed():
     """Download or repair the local model snapshot from HuggingFace."""
     snapshot_valid, reason = validate_model_snapshot(MODEL_PATH)
@@ -83,7 +88,7 @@ def validate_model_snapshot(model_path: str) -> tuple[bool, str]:
     except Exception as error:
         return False, f"Cannot read added_tokens.json: {error}"
 
-    missing_tokens = [token for token in REQUIRED_CUSTOM_TOKENS if token not in added_tokens]
+    missing_tokens = [token for token in REQUIRED_CUSTOM_TOKENS if not has_required_token(added_tokens, token)]
     if missing_tokens:
         return False, (
             "Tokenizer snapshot is missing required custom tokens: "
